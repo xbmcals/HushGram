@@ -30,7 +30,7 @@ RULES = [
     ("View.resetPivot", None,
      r"\b(\w+)\.resetPivot\(\)", r"Api26Compat.resetPivot(\1)"),
     ("Typeface.create(base, weight, italic)", None,
-     r"\bTypeface\.create\(([^,()]+),\s*([^,()]+),\s*([^,()]+)\)",
+     r"\bTypeface\.create\(((?:[^,()]|\([^()]*\))+),\s*((?:[^,()]|\([^()]*\))+),\s*((?:[^,()]|\([^()]*\))+)\)",
      r"Api26Compat.createTypeface(\1, \2, \3)"),
     ("Typeface.getWeight", "Fonts.java",
      r"\b(\w+)\.getWeight\(\)", r"Api26Compat.typefaceWeight(\1)"),
@@ -50,6 +50,14 @@ RULES = [
     ("CaptionLanguage: hypothesis count", "CaptionLanguage.java",
      r"(?<!: )\bresult\.getLocaleHypothesisCount\(\)",
      "(result == null ? 0 : result.getLocaleHypothesisCount())"),
+    ("AnimatedImageDrawable instanceof", None,
+     r"\b(\w+) instanceof AnimatedImageDrawable\b", r"Api26Compat.isAnimatedImage(\1)"),
+    ("AnimatedImageDrawable.setRepeatCount", None,
+     r"\(\(AnimatedImageDrawable\)\s*(\w+)\)\.setRepeatCount\(AnimatedImageDrawable\.REPEAT_INFINITE\)",
+     r"Api26Compat.setRepeatInfinite(\1)"),
+    ("PicturePair: setScreenReaderFocusable", "PicturePair.java",
+     r"(?m)^([ \t]*)setScreenReaderFocusable\(",
+     r"\1if (!Api26Compat.belowApi28()) setScreenReaderFocusable("),
     ("MediaStore.Downloads.EXTERNAL_CONTENT_URI", None,
      r"\bMediaStore\.Downloads\.EXTERNAL_CONTENT_URI", "Api26Compat.downloadsUri()"),
     # THE CRASH FIX. Instagram's own check (X.01gY.A02) throws SecurityException(X.0ezk,
@@ -248,34 +256,114 @@ def _match_paren(src, open_index):
     return -1
 
 
-def hook_header_picture(src):
-    """ImageDecoder is API 28. Below that, decode with BitmapFactory instead (no per-pixel resizing
-    callback, just a power-of-two downscale to at most 2048 px)."""
-    if "Api26Compat.decodeBitmapDownscaled" in src:
-        return src, 0
-    m = re.search(r"^[ \t]*(picture\s*=\s*ImageDecoder\.decodeBitmap\()", src, re.M)
-    if not m:
-        return src, 0
-    start = m.start(1)
-    close = _match_paren(src, m.end(1) - 1)
+FALLBACK_MARK = "hushgram-api28-fallback"
+_IMG_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:(?P<decl>(?:final\s+)?[\w.<>\[\]]+\s+)(?P<var>\w+)\s*=\s*|(?P<ret>return\s+)|(?P<var2>\w+)\s*=\s*)"
+    r"ImageDecoder\.(?P<fn>decodeBitmap|decodeDrawable)\(", re.M)
+_FRAME_RE = re.compile(r"^(?P<indent>[ \t]*)(?P<var>\w+)\s*=\s*(?P<recv>\w+)\.getScaledFrameAtTime\(", re.M)
+
+
+def _statement_end(src, open_index):
+    """(index of the matching ')', index of the ';' ending the statement) or None."""
+    close = _match_paren(src, open_index)
     if close < 0:
-        return src, 0
+        return None
     end = close + 1
     while end < len(src) and src[end] in " \t\r\n":
         end += 1
     if end >= len(src) or src[end] != ";":
-        return src, 0
-    stmt = src[start:end + 1]
-    wrapped = ("if (Api26Compat.belowApi28()) {\n"
-               "            picture = Api26Compat.decodeBitmapDownscaled(bytes, 2048);\n"
-               "        } else {\n            " + stmt + "\n        }")
-    return src[:start] + wrapped + src[end + 1:], 1
+        return None
+    return close, end
 
 
-FILE_HOOKS = {"HeaderPicture.java": ("HeaderPicture: ImageDecoder fallback", hook_header_picture)}
+def _split_args(src, open_index, close_index):
+    args, depth, cur, i = [], 0, [], open_index + 1
+    while i < close_index:
+        c = src[i]
+        if c in "\"'":
+            q, j = c, i + 1
+            while j < close_index and src[j] != q:
+                j += 2 if src[j] == "\\" else 1
+            cur.append(src[i:j + 1])
+            i = j + 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        if c == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    args.append("".join(cur).strip())
+    return args
 
-# Files where guarded calls remain; lint can't follow Api26Compat's checks, so say so for the class.
-SUPPRESS_NEWAPI = {"HeaderPicture.java", "CaptionLanguage.java"}
+
+def wrap_image_decoder(src):
+    """ImageDecoder is API 28. Each statement that decodes with it gets an `if` below Android 9 that
+    decodes with BitmapFactory instead (still image, longer side at most 2048 px); Android 9+ keeps
+    the original statement, in an else branch. Handles `T x = ...;`, `x = ...;` and `return ...;`."""
+    out, pos, count = [], 0, 0
+    for m in _IMG_RE.finditer(src):
+        if m.start() < pos or re.search(FALLBACK_MARK + r"\s*$", src[:m.start()]):
+            continue
+        span = _statement_end(src, m.end() - 1)
+        b = None
+        if span:
+            call = src[src.index("ImageDecoder.", m.start()):span[1] + 1]
+            b = re.search(r"ByteBuffer\.wrap\((\w+)\)", call)
+        if not span or not b:
+            continue
+        ind = m.group("indent")
+        name = "decodeBitmapDownscaled" if m.group("fn") == "decodeBitmap" else "decodeDrawableDownscaled"
+        fallback = f"Api26Compat.{name}({b.group(1)}, 2048)"
+        if m.group("ret"):
+            new = (f"{ind}if (Api26Compat.belowApi28()) {{ return {fallback}; }} // {FALLBACK_MARK}\n"
+                   f"{ind}return {call}")
+        else:
+            var = m.group("var") or m.group("var2")
+            decl = f"{ind}{m.group('decl')}{var};\n" if m.group("decl") else ""
+            new = (f"{decl}{ind}if (Api26Compat.belowApi28()) {{ {var} = {fallback}; }} else {{ // {FALLBACK_MARK}\n"
+                   f"{ind}    {var} = {call}\n{ind}}}")
+        out.append(src[pos:m.start()])
+        out.append(new)
+        pos = span[1] + 1
+        count += 1
+    out.append(src[pos:])
+    return "".join(out), count
+
+
+def wrap_scaled_frame(src):
+    """MediaMetadataRetriever.getScaledFrameAtTime is API 27: below that, getFrameAtTime + a scale."""
+    out, pos, count = [], 0, 0
+    for m in _FRAME_RE.finditer(src):
+        if m.start() < pos or re.search(FALLBACK_MARK + r"\s*$", src[:m.start()]):
+            continue
+        span = _statement_end(src, m.end() - 1)
+        if not span:
+            continue
+        args = _split_args(src, m.end() - 1, span[0])
+        if len(args) != 4:
+            continue
+        ind, var, recv = m.group("indent"), m.group("var"), m.group("recv")
+        call = src[m.start("recv"):span[1] + 1]
+        fallback = f"Api26Compat.scaleBitmap({recv}.getFrameAtTime({args[0]}, {args[1]}), {args[2]}, {args[3]})"
+        out.append(src[pos:m.start()])
+        out.append(f"{ind}if (Api26Compat.belowApi27()) {{ {var} = {fallback}; }} else {{ // {FALLBACK_MARK}\n"
+                   f"{ind}    {var} = {call}\n{ind}}}")
+        pos = span[1] + 1
+        count += 1
+    out.append(src[pos:])
+    return "".join(out), count
+
+
+FILE_HOOKS = {}
+
+# Rules that leave a guarded platform call in the file: lint can't follow Api26Compat's checks.
+GUARD_RULES = {"CaptionLanguage: detectLanguage", "CaptionLanguage: hypothesis count",
+               "PicturePair: setScreenReaderFocusable"}
 _CLASS_RE = re.compile(r"^(?:public\s+|final\s+|abstract\s+)*class\s+\w+", re.M)
 
 
@@ -396,7 +484,7 @@ def main():
         force_min_sdk()
 
     counts = {name: 0 for name, *_ in RULES}
-    counts.update({hook_name: 0 for hook_name, _ in FILE_HOOKS.values()})
+    counts.update({"ImageDecoder fallback": 0, "getScaledFrameAtTime fallback": 0})
     changed_files = []
 
     for path in sorted(ROOT.glob("extensions/**/src/main/java/**/*.java")):
@@ -404,16 +492,21 @@ def main():
             continue
         original = path.read_text(encoding="utf-8")
         src = original
+        guarded = False
         for name, only_in, pattern, repl in RULES:
             if only_in and path.name != only_in:
                 continue
             src, n = re.subn(pattern, repl, src)
             counts[name] += n
-        if path.name in FILE_HOOKS:
-            hook_name, hook = FILE_HOOKS[path.name]
+            if n and name in GUARD_RULES:
+                guarded = True
+        for hook_name, hook in (("ImageDecoder fallback", wrap_image_decoder),
+                                ("getScaledFrameAtTime fallback", wrap_scaled_frame)):
             src, n = hook(src)
             counts[hook_name] += n
-        if path.name in SUPPRESS_NEWAPI and src != original:
+            if n:
+                guarded = True
+        if guarded and src != original:
             src = add_newapi_suppression(src)
         if src != original:
             if IMPORT_LINE not in src:
