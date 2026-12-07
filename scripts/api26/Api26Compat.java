@@ -2,13 +2,16 @@ package app.hushgram.extension.shared;
 
 import android.annotation.SuppressLint;
 import android.app.Application;
+import android.graphics.drawable.AnimatedImageDrawable;
 import android.content.pm.PackageInfo;
+import android.content.res.Resources;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
@@ -40,6 +43,11 @@ public final class Api26Compat {
      */
     public static boolean belowApi28() {
         return SDK < 28;
+    }
+
+    /** True below Android 8.1 (MediaMetadataRetriever.getScaledFrameAtTime needs API 27). */
+    public static boolean belowApi27() {
+        return SDK < 27;
     }
 
     /** True below Android 10 (TextClassifier language detection and similar need API 29). */
@@ -190,6 +198,27 @@ public final class Api26Compat {
         return SDK >= 29 ? Api29.downloads() : MediaStore.Files.getContentUri("external");
     }
 
+    /** ImageDecoder.decodeDrawable fallback: a still BitmapDrawable (animations show their first frame). */
+    public static android.graphics.drawable.Drawable decodeDrawableDownscaled(byte[] bytes, int maxSide) {
+        Bitmap bitmap = decodeBitmapDownscaled(bytes, maxSide);
+        return bitmap == null ? null : new BitmapDrawable((Resources) null, bitmap);
+    }
+
+    /** Scales to exactly w x h; returns the source unchanged if the size is unusable. */
+    public static Bitmap scaleBitmap(Bitmap source, int w, int h) {
+        if (source == null || w <= 0 || h <= 0) return source;
+        return Bitmap.createScaledBitmap(source, w, h, true);
+    }
+
+    /** AnimatedImageDrawable only exists from Android 9. */
+    public static boolean isAnimatedImage(android.graphics.drawable.Drawable d) {
+        return SDK >= 28 && Api28.isAnimated(d);
+    }
+
+    public static void setRepeatInfinite(android.graphics.drawable.Drawable d) {
+        if (SDK >= 28) Api28.repeatInfinite(d);
+    }
+
     // ---- Real API calls, isolated --------------------------------------------
 
     private static final class Api28 {
@@ -208,6 +237,12 @@ public final class Api26Compat {
         static int bottom(DisplayCutout c) { return c.getSafeInsetBottom(); }
         static Typeface create(Typeface b, int w, boolean i) { return Typeface.create(b, w, i); }
         static int weight(Typeface t) { return t.getWeight(); }
+        static boolean isAnimated(android.graphics.drawable.Drawable d) { return d instanceof AnimatedImageDrawable; }
+        static void repeatInfinite(android.graphics.drawable.Drawable d) {
+            if (d instanceof AnimatedImageDrawable) {
+                ((AnimatedImageDrawable) d).setRepeatCount(AnimatedImageDrawable.REPEAT_INFINITE);
+            }
+        }
     }
 
     private static final class Api29 {
